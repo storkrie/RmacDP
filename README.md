@@ -9,7 +9,7 @@ Run a second macOS user account in a window so macros run in the background whil
 
 ## Setup
 
-1. Download the latest DMG from [Releases](https://github.com/Emanboiee/RmacDP/releases), drag **RmacDP.app** to **Applications**, and open it.
+1. Download the latest DMG from [Releases](https://github.com/storkrie/RmacDP/releases), drag **RmacDP.app** to **Applications**, and open it.
 2. Click **Grant Access** (Accessibility) — and **Input Monitoring** if shown — then relaunch if prompted.
 3. Click **Quick Setup…** to create a Standard second account, enable Screen Sharing, apply Lite Desktop Mode, and optionally install automatic logout in one admin prompt (or set them up manually in System Settings).
 4. Pick the account, enter its password, and click **Connect**.
@@ -59,7 +59,7 @@ sudo rm -f "/Users/SHORT_NAME/Library/LaunchAgents/local.rmacdp.logout-agent.pli
 Requires Xcode Command Line Tools (`xcode-select --install`):
 
 ```bash
-git clone https://github.com/Emanboiee/RmacDP.git && cd RmacDP
+git clone https://github.com/storkrie/RmacDP.git && cd RmacDP
 bash build-app.sh          # or --system-node for an offline build
 open dist/RmacDP.app
 bash Tests/check-offline.sh
