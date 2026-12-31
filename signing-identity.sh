@@ -153,6 +153,9 @@ rmacdp_sign_bundle() {
             fi
         done <<< "$(find "$bundle/Contents/Helpers" -maxdepth 1 -name '*.app' -type d)"
     fi
+    if [ -f "$bundle/Contents/Helpers/rmacdp-window-repair" ]; then
+        "$codesign_bin" --force --options runtime --sign "$identity" --identifier local.rmacdp.window-repair "$bundle/Contents/Helpers/rmacdp-window-repair" || return 1
+    fi
     if [ -f "$bundle/Contents/MacOS/node" ]; then
         # V8 needs allow-jit to reserve CodeRange under hardened runtime; never
         # give node the viewer's apple-events entitlement.

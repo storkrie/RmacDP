@@ -731,7 +731,7 @@ test('the console evidence is read without changing anything', () => {
 test('the viewer rechecks right before loading and fails through abort', () => {
     const show = functionSlice(viewerSource, 'private func show(port: UInt16) async -> Bool');
     assert.match(show, /configureFixedMode\(ExperimentalDisplayRequest\.singleFixedSize/);
-    assert.match(show, /if fixedMode \{\s*guard let fixedResolutionProblem else \{ return false \}[\s\S]*?Self\.startupCheckTimeout[\s\S]*?if let problem = await fixedResolutionProblem\(\)/);
+    assert.match(show, /if fixedMode \|\| attachKeptSession \{\s*guard let fixedResolutionProblem else \{ return false \}[\s\S]*?Self\.startupCheckTimeout[\s\S]*?if let problem = await fixedResolutionProblem\(\)/);
     assert.match(show, /startupFailure = FixedResolutionError/);
 
     const abort = functionSlice(viewerSource, 'private func abort(');

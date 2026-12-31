@@ -33,6 +33,17 @@ test -x "$contents/Resources/LiteDesktop/optimize-second-account.sh"
 cmp quick-setup.sh "$contents/Resources/QuickSetup/quick-setup.sh"
 test -x "$contents/Resources/QuickSetup/quick-setup.sh"
 cmp Sources/viewer-relay.mjs "$contents/Resources/viewer-relay.mjs"
+cmp Sources/session-keeper.mjs "$contents/Resources/session-keeper.mjs"
+repair="$contents/Helpers/rmacdp-window-repair"
+test -x "$repair"
+repair_signature=$(/usr/bin/codesign -d --verbose=4 "$repair" 2>&1)
+grep -q 'Identifier=local.rmacdp.window-repair' <<<"$repair_signature"
+grep -q 'flags=.*runtime' <<<"$repair_signature"
+/usr/bin/codesign --verify --strict "$repair"
+if [[ Sources/WindowRepair/main.swift -nt "$repair" ]]; then
+    echo "Window repair tool predates Sources/WindowRepair/main.swift. Rebuild before deploying." >&2
+    exit 1
+fi
 for excluded in ard/hp/vendor/libav/sources ard/tests noVNC/app/locale; do
     test ! -e "$contents/Resources/noVNC-ARD/$excluded"
 done
