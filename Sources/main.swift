@@ -4990,6 +4990,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 continue
             }
             let last = keeperProcesses[userID]
+            if !held, let last, !last.isRunning, last.terminationReason == .exit,
+                      last.terminationStatus == SessionKeeper.refusedStatus {
+                // Never retry a refused password, and don't hold it in memory.
+                NSLog("RmacDP session keeper sign-in refused for %@", request.username)
+                status.stringValue = "Kept display for \(request.username) won't be kept: Screen Sharing refused its password. Connect once with the current password to update it."
+                keeperProcesses.removeValue(forKey: userID)
+                keepRequests.removeValue(forKey: userID)
+                continue
+            }
             guard !held, request.attempts < 6, last?.isRunning != true,
                   // The same wrong password again could lock the account.
                   request.attempts == 0 || last?.terminationStatus != SessionKeeper.refusedStatus,
@@ -6320,7 +6329,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             }
             let keeperPassword = self.username == username && !enteredPassword.isEmpty
                 ? enteredPassword
-                : (readSavedPasswords()[PasswordVault.accountKey(username)] ?? enteredPassword)
+                : (self.keepDisplayAlive && !self.logsOutOnClose
+                    ? (readSavedPasswords()[PasswordVault.accountKey(username)] ?? enteredPassword)
+                    : enteredPassword)
             let keeperDisplays = SessionKeeper.held(userID, in: Self.keeperDirectory)?.displays
                 ?? (displayConfiguration.isEmpty ? "default" : displayConfiguration.joined(separator: "+"))
             viewer.onFirstPicture = { [weak self, weak viewer] in
@@ -6456,7 +6467,8 @@ enum SessionKeeper {
         process.arguments = [script.path, "5900", statusPath, repairTool.path, String(userID)]
         process.standardInput = input
         process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
+        // The helper never prints the password; forward errors to the log.
+        process.standardError = FileHandle.standardError
         // Written before the launch: the pipe holds it, and nothing can be
         // gone from the other end yet.
         try input.fileHandleForWriting.write(contentsOf: JSONEncoder().encode(

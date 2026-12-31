@@ -35,16 +35,26 @@ enum WindowRepairLogic {
             .min { cost(modes[$0]) < cost(modes[$1]) }
     }
 
+    /// Consecutive failed attempts to set a mode before giving up (teardown churn can fail once).
+    static let maximumRepairFailures = 4
+
     /// Polls until the deadline and repairs only placement that stays broken.
+    /// A failed mode set during WindowServer churn resets the readings instead of
+    /// ending the watch; only a run of consecutive failures or the repair budget stops it.
     static func watch(now: () -> TimeInterval, wait: (TimeInterval) -> Void,
                       isStuck: () -> Bool, repair: () -> Bool) {
         let deadline = now() + watchTime
-        var stuck = 0, repairs = 0
+        var stuck = 0, repairs = 0, failures = 0
         while now() < deadline {
             stuck = isStuck() ? stuck + 1 : 0
             if stuck >= stuckReadings {
-                guard repairs < maximumRepairs, repair() else { return }
-                repairs += 1
+                guard failures < maximumRepairFailures, repairs < maximumRepairs else { return }
+                if repair() {
+                    repairs += 1
+                    failures = 0
+                } else {
+                    failures += 1
+                }
                 stuck = 0
             }
             wait(1.5)
@@ -159,6 +169,16 @@ enum WindowPlacementRepair {
         let lock = open(NSTemporaryDirectory() + "rmacdp-window-placement.lock",
                         O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard lock >= 0, flock(lock, LOCK_EX) == 0 else { return 1 }
+        defer { close(lock) }
+        // Coalesce queued watchers: if another run just finished a full watch,
+        // this one was queued behind it and must not repeat the mode changes.
+        var info = stat()
+        if fstat(lock, &info) == 0 {
+            let nowEpoch = Date().timeIntervalSince1970
+            let modified = TimeInterval(info.st_mtimespec.tv_sec) + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000
+            if nowEpoch - modified >= 0, nowEpoch - modified < WindowRepairLogic.watchTime { return 0 }
+        }
+        defer { futimens(lock, nil) }
         WindowRepairLogic.watch(now: { ProcessInfo.processInfo.systemUptime },
                                 wait: { Thread.sleep(forTimeInterval: $0) },
                                 isStuck: { status(of: checkArgument) == stuckStatus }) {

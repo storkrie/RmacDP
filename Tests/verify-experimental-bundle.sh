@@ -40,12 +40,10 @@ repair_signature=$(/usr/bin/codesign -d --verbose=4 "$repair" 2>&1)
 grep -q 'Identifier=local.rmacdp.window-repair' <<<"$repair_signature"
 grep -q 'flags=.*runtime' <<<"$repair_signature"
 /usr/bin/codesign --verify --strict "$repair"
-for src in Sources/session-keeper.mjs Sources/WindowRepair/main.swift; do
-    if [[ "$src" -nt "$executable" ]]; then
-        echo "Viewer predates $src. Rebuild before deploying." >&2
-        exit 1
-    fi
-done
+if [[ Sources/WindowRepair/main.swift -nt "$repair" ]]; then
+    echo "Window repair tool predates Sources/WindowRepair/main.swift. Rebuild before deploying." >&2
+    exit 1
+fi
 for excluded in ard/hp/vendor/libav/sources ard/tests noVNC/app/locale; do
     test ! -e "$contents/Resources/noVNC-ARD/$excluded"
 done

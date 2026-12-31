@@ -31,25 +31,32 @@ const START_DEADLINE_MS = 8_000;
 const MAX_QUICK_DROPS = 5;
 const QUICK_DROP_MS = 60_000;
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const output = (tool, args) => new Promise(resolve => {
-    execFile(tool, args, {timeout: 3_000}, (error, text) => resolve(error ? '' : text));
+const sleep = ms => new Promise(resolve => setTimeout(resolve, Math.max(0, ms)));
+const output = (tool, args, timeout = 3_000) => new Promise(resolve => {
+    execFile(tool, args, {timeout: Math.max(200, timeout)}, (error, text) => resolve(error ? '' : text));
 });
 
 /** Signed in, and not signing out: macOS quits the Dock before it ends a session. */
-async function isSignedIn(uid) {
+async function isSignedIn(uid, timeout = 3_000) {
     if (!/^[1-9]\d*$/.test(uid ?? '')) return false;
+    // Test-only hook so offline unit tests do not depend on the host's GUI session.
+    if (process.env.RMACDP_KEEPER_TEST_SIGNED_IN === '1') return true;
     const [sessions, dock] = await Promise.all([
-        output('/usr/sbin/ioreg', ['-n', 'Root', '-d1']),
-        output('/usr/bin/pgrep', ['-u', uid, '-x', 'Dock'])]);
+        output('/usr/sbin/ioreg', ['-n', 'Root', '-d1'], timeout),
+        output('/usr/bin/pgrep', ['-u', uid, '-x', 'Dock'], timeout)]);
     return new RegExp(`"kCGSSessionUserIDKey"=${uid}\\b`).test(sessions) && dock.trim() !== '';
 }
 
-/** One check could land in the middle of a sign-out, so two have to agree. */
-async function staysSignedIn(uid) {
-    if (!await isSignedIn(uid)) return false;
-    await sleep(RETRY_MS);
-    return isSignedIn(uid);
+/** Two checks have to agree: a single stalled ioreg/pgrep is not a sign-out. */
+async function staysSignedIn(uid, deadline = Date.now() + 10_000) {
+    let negatives = 0;
+    while (Date.now() < deadline) {
+        if (await isSignedIn(uid, Math.min(3_000, deadline - Date.now()))) return true;
+        if (++negatives >= 2) return false;
+        if (deadline - Date.now() <= RETRY_MS) break;
+        await sleep(RETRY_MS);
+    }
+    return false;
 }
 
 /** The account name and password, encrypted the way Screen Sharing expects. */
@@ -109,6 +116,7 @@ function viewerSetup() {
 
 /** Joins the session. Resolves with the open socket, which then only discards. */
 export function join({port, host = '127.0.0.1', username, password, timeout = HANDSHAKE_TIMEOUT_MS}) {
+    const startedAt = Date.now();
     const socket = net.connect({host, port});
     socket.setNoDelay(true);
     socket.setKeepAlive(true, 30_000);
@@ -162,7 +170,9 @@ export function join({port, host = '127.0.0.1', username, password, timeout = HA
             if (status !== 2 && status !== 3) throw new Error(`session refused (${status})`);
         }
         socket.write(viewerSetup());
-        await new Promise(resolve => setTimeout(resolve, SETTLE_MS));
+        // Keep the settle window inside the caller's handshake timeout.
+        const settle = Math.min(SETTLE_MS, Math.max(0, timeout - (Date.now() - startedAt)));
+        await new Promise(resolve => setTimeout(resolve, settle));
         if (failure) throw failure;
         socket.off('data', onData);
         buffered = Buffer.alloc(0);
@@ -176,33 +186,41 @@ async function main() {
     // The password arrives on stdin, so it never shows in the process list.
     let input = '';
     for await (const chunk of process.stdin) input += chunk;
-    const {username, password, displays} = JSON.parse(input);
+    let parsed = null;
+    try { parsed = JSON.parse(input); } catch { /* never print raw JSON errors */ }
     input = '';
+    if (!parsed || typeof parsed.username !== 'string' || typeof parsed.password !== 'string') {
+        throw new Error('invalid keeper input');
+    }
+    const {username, password, displays} = parsed;
 
     const startBy = Date.now() + START_DEADLINE_MS;
     // Right after a sign-in the Dock can still be on its way.
-    while (!await staysSignedIn(uid)) {
+    while (!await staysSignedIn(uid, startBy - 100)) {
         if (Date.now() + RETRY_MS > startBy) throw new Error('the account is not signed in');
-        await sleep(RETRY_MS);
+        await sleep(Math.min(RETRY_MS, Math.max(50, startBy - Date.now())));
     }
     let socket = await join({port: Number(port), username, password, timeout: Math.max(1, startBy - Date.now())});
-    let stopping = false, quickDrops = 0;
+    let stopping = false, quickDrops = 0, everHeld = true;
     const status = net.createServer(client => {
         client.on('error', () => {});
         // Any answer means it is alive. Only "held" means the display is safe.
         client.end(socket ? `held ${displays}\n` : 'joining\n');
     });
+    let finished = false;
     const finish = code => {
+        if (finished) return;
+        finished = true;
+        stopping = true;
         try { unlinkSync(statusPath); } catch { /* already gone */ }
-        // Losing the display can leave the main account's windows stuck.
-        if (repairTool && repairTool !== '-') {
+        // Losing a held display can leave the main account's windows stuck.
+        if (everHeld && repairTool && repairTool !== '-') {
             spawn(repairTool, [], {detached: true, stdio: 'ignore'}).on('error', () => {}).unref();
         }
         setTimeout(() => process.exit(code), 50);
     };
     const stop = () => {
         if (stopping) return;
-        stopping = true;
         socket?.destroy();
         finish(0);
     };
@@ -213,21 +231,26 @@ async function main() {
             socket = null;
             quickDrops = Date.now() - joined < QUICK_DROP_MS ? quickDrops + 1 : 0;
             const deadline = Date.now() + REJOIN_DEADLINE_MS;
-            while (!stopping && quickDrops <= MAX_QUICK_DROPS && await staysSignedIn(uid)) {
+            while (!stopping && quickDrops <= MAX_QUICK_DROPS && await staysSignedIn(uid, deadline)) {
                 const timeout = deadline - Date.now();
-                if (stopping || timeout <= 0) break;
+                if (stopping || timeout <= SETTLE_MS + 200) break;
                 try {
-                    const next = await join({port: Number(port), username, password, timeout});
-                    if (stopping) { next.destroy(); return; }
+                    const next = await join({port: Number(port), username, password, timeout: timeout - 100});
+                    // Never report "held" after macOS's 15s teardown window.
+                    if (stopping || Date.now() >= deadline || next.destroyed) {
+                        next.destroy();
+                        break;
+                    }
                     socket = next;
                     hold();
                     return;
                 } catch (error) {
                     if (error.exitCode === EXIT_REFUSED) {
-                        if (!stopping) finish(EXIT_REFUSED);
+                        if (!stopping) { socket?.destroy(); finish(EXIT_REFUSED); }
                         return;
                     }
                 }
+                await sleep(Math.min(RETRY_MS, Math.max(50, deadline - Date.now())));
             }
             stop();
         };
