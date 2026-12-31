@@ -28,8 +28,8 @@ if [[ "${1:-}" == --system-node ]]; then system_node=true; shift; fi
 [[ "$app_path" == "$PWD/dist/RmacDP.app" ]] || die "unexpected install target: $app_path"
 
 for f in Sources/Info.plist Sources/RmacDP.entitlements.plist Sources/LogoutAgent.entitlements.plist Sources/Node.entitlements.plist \
-         Sources/DesktopViewer.swift Sources/main.swift \
-         Sources/viewer-relay.mjs \
+         Sources/DesktopViewer.swift Sources/main.swift Sources/WindowRepair/main.swift \
+         Sources/viewer-relay.mjs Sources/session-keeper.mjs \
          install-logout-helper.sh Sources/rmacdp-logout optimize-second-account.sh quick-setup.sh; do
   [[ -f "$f" ]] || die "missing source file: $f"
 done
@@ -76,6 +76,7 @@ rm -rf \
   "$stage_app/Contents/Resources/noVNC-ARD/ard/tests" \
   "$stage_app/Contents/Resources/noVNC-ARD/noVNC/app/locale"
 cp Sources/viewer-relay.mjs "$stage_app/Contents/Resources/viewer-relay.mjs"
+cp Sources/session-keeper.mjs "$stage_app/Contents/Resources/session-keeper.mjs"
 
 # --- bundled logout setup ----------------------------------------------------
 # Keep the installer next to the helper source it resolves relative to itself,
@@ -134,6 +135,9 @@ ditto "$logout_agent_app" "$stage_app/Contents/Helpers/RmacDP Logout Agent.app"
 "$swiftc" -target "$target" -O \
   Sources/DesktopViewer.swift Sources/main.swift \
   -o "$stage_app/Contents/MacOS/$executable_name"
+"$swiftc" -target "$target" -O \
+  Sources/WindowRepair/main.swift \
+  -o "$stage_app/Contents/Helpers/rmacdp-window-repair"
 
 # --- sign (explicit or saved identity; ad-hoc when unconfigured), then verify -
 sign_identity=$(rmacdp_resolve_signing_identity)

@@ -33,6 +33,19 @@ test -x "$contents/Resources/LiteDesktop/optimize-second-account.sh"
 cmp quick-setup.sh "$contents/Resources/QuickSetup/quick-setup.sh"
 test -x "$contents/Resources/QuickSetup/quick-setup.sh"
 cmp Sources/viewer-relay.mjs "$contents/Resources/viewer-relay.mjs"
+cmp Sources/session-keeper.mjs "$contents/Resources/session-keeper.mjs"
+repair="$contents/Helpers/rmacdp-window-repair"
+test -x "$repair"
+repair_signature=$(/usr/bin/codesign -d --verbose=4 "$repair" 2>&1)
+grep -q 'Identifier=local.rmacdp.window-repair' <<<"$repair_signature"
+grep -q 'flags=.*runtime' <<<"$repair_signature"
+/usr/bin/codesign --verify --strict "$repair"
+for src in Sources/session-keeper.mjs Sources/WindowRepair/main.swift; do
+    if [[ "$src" -nt "$executable" ]]; then
+        echo "Viewer predates $src. Rebuild before deploying." >&2
+        exit 1
+    fi
+done
 for excluded in ard/hp/vendor/libav/sources ard/tests noVNC/app/locale; do
     test ! -e "$contents/Resources/noVNC-ARD/$excluded"
 done

@@ -104,9 +104,11 @@ before(() => {
     fs.mkdirSync(path.join(copy, 'Sources'), { recursive: true });
     fs.copyFileSync(path.join(repository, 'Sources', 'Info.plist'),
                     path.join(copy, 'Sources', 'Info.plist'));
-    for (const file of ['DesktopViewer.swift', 'main.swift', 'viewer-relay.mjs']) {
+    for (const file of ['DesktopViewer.swift', 'main.swift', 'viewer-relay.mjs', 'session-keeper.mjs']) {
         fs.writeFileSync(path.join(copy, 'Sources', file), `// scratch ${file}\n`);
     }
+    fs.mkdirSync(path.join(copy, 'Sources', 'WindowRepair'), { recursive: true });
+    fs.writeFileSync(path.join(copy, 'Sources', 'WindowRepair', 'main.swift'), '// scratch window repair\n');
     fs.cpSync(path.join(repository, 'Sources', 'Icons'), path.join(copy, 'Sources', 'Icons'), {recursive: true});
     fs.mkdirSync(path.join(copy, 'Sources', 'LogoutAgent'), { recursive: true });
     fs.writeFileSync(path.join(copy, 'Sources', 'LogoutAgent', 'main.swift'), '// scratch agent\n');
@@ -226,6 +228,11 @@ test('the viewer bundles the logout setup and leaves the independent agent alone
                  'the outer app must sign with hardened runtime and entitlements');
     assert.match(signingLog, /--options runtime --entitlements .*LogoutAgent\.entitlements\.plist --sign - [^\n]*Helpers[\\/]RmacDP Logout Agent\.app/,
                  'nested helper apps keep their apple-events entitlements');
+    assert.equal(fs.readFileSync(path.join(built, 'Contents', 'Resources', 'session-keeper.mjs'), 'utf8'),
+                 '// scratch session-keeper.mjs\n');
+    assert.ok(fs.existsSync(path.join(built, 'Contents', 'Helpers', 'rmacdp-window-repair')));
+    assert.match(signingLog, /--options runtime --sign - --identifier local\.rmacdp\.window-repair [^\n]*Helpers[\\/]rmacdp-window-repair/,
+                 'the window repair binary is signed with hardened runtime and its own identifier');
     assert.doesNotMatch(signingLog, /--force --sign - [^\n]*--options runtime/,
                         'every codesign call goes through hardened runtime');
 });
