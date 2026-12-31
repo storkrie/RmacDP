@@ -183,6 +183,29 @@ export function join({port, host = '127.0.0.1', username, password, timeout = HA
 
 async function main() {
     const [port, statusPath, repairTool, uid] = process.argv.slice(2);
+    let stopping = false, quickDrops = 0, everHeld = false;
+    let socket = null, statusServer = null, finished = false;
+
+    const finish = code => {
+        if (finished) return;
+        finished = true;
+        stopping = true;
+        try { unlinkSync(statusPath); } catch { /* already gone */ }
+        // Losing a held display can leave the main account's windows stuck.
+        if (everHeld && repairTool && repairTool !== '-') {
+            spawn(repairTool, [], {detached: true, stdio: 'ignore'}).on('error', () => {}).unref();
+        }
+        setTimeout(() => process.exit(code), 50);
+    };
+    const stop = () => {
+        if (stopping) return;
+        socket?.destroy();
+        finish(0);
+    };
+    // Handle SIGTERM from the very start (including staysSignedIn/join before
+    // the status socket exists), so releaseSessionKeepers never leaves an orphan.
+    process.on('SIGTERM', stop);
+
     // The password arrives on stdin, so it never shows in the process list.
     let input = '';
     for await (const chunk of process.stdin) input += chunk;
@@ -200,31 +223,15 @@ async function main() {
         if (Date.now() + RETRY_MS > startBy) throw new Error('the account is not signed in');
         await sleep(Math.min(RETRY_MS, Math.max(50, startBy - Date.now())));
     }
-    let socket = await join({port: Number(port), username, password, timeout: Math.max(1, startBy - Date.now())});
-    let stopping = false, quickDrops = 0, everHeld = true;
-    const status = net.createServer(client => {
+    socket = await join({port: Number(port), username, password, timeout: Math.max(1, startBy - Date.now())});
+    if (stopping) { socket.destroy(); return; }
+    const status = statusServer = net.createServer(client => {
         client.on('error', () => {});
         // Any answer means it is alive. Only "held" means the display is safe.
         client.end(socket ? `held ${displays}\n` : 'joining\n');
     });
-    let finished = false;
-    const finish = code => {
-        if (finished) return;
-        finished = true;
-        stopping = true;
-        try { unlinkSync(statusPath); } catch { /* already gone */ }
-        // Losing a held display can leave the main account's windows stuck.
-        if (everHeld && repairTool && repairTool !== '-') {
-            spawn(repairTool, [], {detached: true, stdio: 'ignore'}).on('error', () => {}).unref();
-        }
-        setTimeout(() => process.exit(code), 50);
-    };
-    const stop = () => {
-        if (stopping) return;
-        socket?.destroy();
-        finish(0);
-    };
     const hold = () => {
+        everHeld = true;
         const joined = Date.now();
         const dropped = async () => {
             if (stopping) return;
@@ -265,7 +272,6 @@ async function main() {
         if (process.ppid !== ownerPid || process.ppid === 1) stop();
     }, 5_000);
     parentWatch.unref();
-    process.on('SIGTERM', stop);
     try { unlinkSync(statusPath); } catch { /* none left over */ }
     status.on('error', stop);
     status.listen(statusPath, () => {

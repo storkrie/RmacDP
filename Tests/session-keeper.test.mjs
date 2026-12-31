@@ -335,4 +335,17 @@ test('RmacDP wires the keeper opt-in, safety release and kept-session reattach s
     // Quitting RmacDP cleans up its keeper processes (no orphans holding passwords).
     assert.match(swiftFunctionBody(main, 'func applicationWillTerminate('), /releaseSessionKeepers\(\)/);
     assert.match(keep, /terminationStatus == SessionKeeper\.refusedStatus/);
+
+    // Seat 2 lifecycle guards: logout refusal must not strip the keeper, and
+    // a kept-session reconnect must still verify the keeper before page load.
+    const beginLogout = swiftFunctionBody(main, 'private func beginLogout(');
+    const beforeDecision = beginLogout.slice(0, beginLogout.indexOf('LogoutCoordinator.startDecision'));
+    assert.doesNotMatch(beforeDecision, /releaseSessionKeepers/);
+    assert.match(beginLogout, /case \.request\(let fingerprint\):\s+releaseSessionKeepers\(for: \[userID\]\)/);
+    assert.match(main, /viewer\.attachKeptSession = keptSession/);
+    assert.match(main, /if keptSession, !isKept\(userID\)/);
+    assert.match(readFileSync(new URL('../Sources/DesktopViewer.swift', import.meta.url), 'utf8'),
+                 /if fixedMode \|\| attachKeptSession \{\s*guard let fixedResolutionProblem/);
+    assert.match(swiftFunctionBody(main, 'private func keepSessions()'), /!held, request\.attempts >= 6/);
+    assert.match(main, /Release Kept Displays/);
 });

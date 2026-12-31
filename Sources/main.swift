@@ -2563,6 +2563,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     private var keepRequests: [uid_t: KeepRequest] = [:]
     private var keeperProcesses: [uid_t: Process] = [:]
     private var keeperMonitor: Timer?
+    /// Accounts whose open viewer attached to a keeper-held display without
+    /// requesting a new size, so the fixed-size mismatch check doesn't reject it.
+    private var keptSessionViewers: Set<uid_t> = []
+    private var pendingKeptSession = false
     private var launchAccount: String? = {
         let arguments = Array(CommandLine.arguments.dropFirst())
         guard arguments.count == 2, arguments[0] == "--connect" else { return nil }
@@ -3032,6 +3036,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         minimizeLauncher.state = defaults.bool(forKey: "minimizeLauncher") ? .on : .off
         logOutOnClose.state = logsOutOnClose ? .on : .off
         keepDisplayBox.state = keepDisplayAlive ? .on : .off
+        keepDisplayBox.toolTip = "Uses ~25 MB to keep the second account's private display alive while its viewer is closed. Turning off automatic logout is required. A kept display is released when you quit RmacDP or turn this setting off."
         forwardShortcutsBox.state = (defaults.object(forKey: "forwardSystemShortcuts") as? Bool ?? true) ? .on : .off
         preferThousandsBox.state = defaults.bool(forKey: "preferThousands") ? .on : .off
         autoSyncClipboardBox.state = (defaults.object(forKey: "autoSyncClipboard") as? Bool ?? false) ? .on : .off
@@ -3139,7 +3144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let sessionHeading = NSTextField(labelWithString: "Session & Power")
         sessionHeading.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
         sessionHeading.textColor = .systemTeal
-        let sessionHint = NSTextField(wrappingLabelWithString: "Changes save automatically. Keep awake and logout apply immediately; minimize launcher applies to the next viewer.")
+        let sessionHint = NSTextField(wrappingLabelWithString: "Changes save automatically. Keep awake and logout apply immediately; minimize launcher applies to the next viewer. Keep display also applies immediately.")
         sessionHint.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         sessionHint.textColor = .secondaryLabelColor
         let sessionCard = makeTintedCard(views: [sessionHeading, keepAwake, minimizeLauncher, logOutOnClose, keepDisplayBox, sessionHint], tint: .systemTeal)
@@ -4919,8 +4924,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         // running after the viewer closes and is cancelled only by a reopen,
         // a safety disconnect, or its own bounded completion.
         inputShield.reset(uid: userID)
-        desktopViewers.removeValue(forKey: userID)?.stop()
+        if let viewer = desktopViewers.removeValue(forKey: userID) {
+            viewer.stop()
+            windowRepairLaunch()
+        }
         viewerDisplayConfigurations.removeValue(forKey: userID)
+        keptSessionViewers.remove(userID)
         // Only the last dual viewer ending clears the streak; a remaining
         // single viewer keeps the base guard, not this one.
         if !hasDualViewer {
@@ -4955,6 +4964,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         if logsOutOnClose || !keepDisplayAlive { releaseSessionKeepers() }
     }
 
+    /// Runs the separate window-placement repair helper (a no-op unless a
+    /// removed Screen Sharing display left this account's WindowServer stuck).
+    private func windowRepairLaunch() {
+        WindowPlacementRepair.launch()
+    }
+
+    @objc func releaseKeptDisplays() {
+        releaseSessionKeepers()
+        status.stringValue = "Released kept displays. Accounts stay signed in; macOS will remove their private displays in ~15 seconds."
+    }
+
     private func monitorKeptSessions() {
         keepSessions()
         guard keeperMonitor == nil else { return }
@@ -4982,10 +5002,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 request.displaySeen = Date()
                 if held, request.started.timeIntervalSinceNow < -60 { request.attempts = 0 }
                 keepRequests[userID] = request
-            } else if request.displaySeen.timeIntervalSinceNow < -SessionKeeper.displayGrace,
-                      keeperProcesses[userID]?.isRunning != true {
+            } else if request.displaySeen.timeIntervalSinceNow < -SessionKeeper.displayGrace {
                 // The display may be gone. A helper started now would hold a
-                // session that shares the built-in one.
+                // session that shares the built-in one, so stop it too.
+                releaseSessionKeepers(for: [userID])
+                continue
+            }
+            if !held, request.attempts >= 6 {
+                NSLog("RmacDP session keeper gave up after 6 attempts for %@", request.username)
                 keepRequests.removeValue(forKey: userID)
                 continue
             }
@@ -5030,19 +5054,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 
     private func releaseSessionKeepers(for userIDs: [uid_t]? = nil) {
         let targets = userIDs ?? Array(Set(keepRequests.keys).union(keeperProcesses.keys))
+        var releasedAny = false
         for userID in targets {
             keepRequests.removeValue(forKey: userID)
-            if let process = keeperProcesses.removeValue(forKey: userID), process.isRunning {
+            let tracked = keeperProcesses.removeValue(forKey: userID)
+            if let process = tracked, process.isRunning {
                 process.terminate()
+                releasedAny = true
             }
-            if let helper = SessionKeeper.ask(userID, in: Self.keeperDirectory) {
+            // Only signal socket owners for helpers we didn't already stop.
+            if tracked == nil, let helper = SessionKeeper.ask(userID, in: Self.keeperDirectory) {
                 kill(helper.pid, SIGTERM)
+                releasedAny = true
             }
         }
         if keepRequests.isEmpty, let timer = keeperMonitor {
             timer.invalidate()
             keeperMonitor = nil
         }
+        if releasedAny { windowRepairLaunch() }
     }
 
 
@@ -5202,7 +5232,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     private func beginLogout(for viewer: DesktopViewer, userID: uid_t,
                              username: String) -> LogoutStartResult {
         guard logsOutOnClose else { return .skipped }
-        releaseSessionKeepers(for: [userID])
         guard logoutRequests.begin(userID) else { return .alreadyInFlight }
         let pending = LogoutAttemptState(username: username, fingerprint: nil)
         logoutAttempts[userID] = pending
@@ -5225,6 +5254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 stopViewer(for: userID)
                 finishLogoutAttempt(userID, message: "Kept \(username) signed in. \(message)")
             case .request(let fingerprint):
+                releaseSessionKeepers(for: [userID])
                 logoutAttempts[userID]?.fingerprint = fingerprint
                 status.stringValue = "Logging \(username) out…"
                 refreshSignOut()
@@ -5297,9 +5327,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         case .started, .alreadyInFlight:
             return
         case .skipped:
+            let keeping = !logsOutOnClose && (isKept(userID) || keepRequests[userID] != nil)
             stopViewer(for: userID)
             if !logsOutOnClose {
-                status.stringValue = "Viewer for \(username) closed."
+                status.stringValue = keeping
+                    ? "Viewer for \(username) closed. Its virtual display stays alive in the background (Release Kept Displays in the RmacDP menu ends it)."
+                    : "Viewer for \(username) closed."
             }
         case .refused:
             stopViewer(for: userID)
@@ -5683,8 +5716,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         let hadKeepers = !keepRequests.isEmpty || !keeperProcesses.isEmpty
+        let hadViewers = !desktopViewers.isEmpty
         releaseSessionKeepers()
-        if hadKeepers { WindowPlacementRepair.launch() }
+        if hadViewers, !hadKeepers { WindowPlacementRepair.launch() }
         keeperMonitor?.invalidate()
         keeperMonitor = nil
         preparingViewer?.stop()
@@ -6173,7 +6207,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         if let viewer = desktopViewers[userID] {
             // A different display configuration needs a fresh viewer: never
             // silently hand back one that was started with other settings.
-            guard viewerDisplayConfigurations[userID] == experimentalViewerResolutions else {
+            guard viewerDisplayConfigurations[userID] == experimentalViewerResolutions
+                    || keptSessionViewers.contains(userID) else {
                 status.stringValue = "A viewer is already open with different display settings. Disconnect it before applying the new settings."
                 return
             }
@@ -6193,6 +6228,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let skipFixedResolution = connectWithoutFixedResolution
         connectWithoutFixedResolution = false
         let kept = isKept(userID)
+        pendingKeptSession = kept
         let requestedDisplays = (skipFixedResolution || kept) ? [] : experimentalViewerResolutions
         let ticket = UUID()
         connectionTicket = ticket
@@ -6272,6 +6308,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         // whatever the pickers say now.
         let displayConfiguration = pendingDisplayConfiguration
         pendingDisplayConfiguration = []
+        let keptSession = pendingKeptSession
+        pendingKeptSession = false
         preparingViewer?.timing?.mark(.probe)
         guard available else {
             endConnecting()
@@ -6284,6 +6322,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let ticket = connectionTicket
         connecting(userID, username, "Screen Sharing answered. Preparing the desktop…")
         Task { @MainActor in
+            if keptSession, !isKept(userID) {
+                endConnecting()
+                status.stringValue = "The kept display closed before the viewer could reconnect. Connect again for a fresh session."
+                return
+            }
             let problem = displayConfiguration.count == 1
                 ? await fixedResolutionProblem(username: username, userID: userID) : nil
             guard ticket == connectionTicket else { return }
@@ -6323,6 +6366,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             desktopViewers[userID] = viewer
             viewerDisplayConfigurations[userID] = displayConfiguration
             viewer.experimentalResolutions = displayConfiguration
+            viewer.attachKeptSession = keptSession
+            if keptSession { keptSessionViewers.insert(userID) } else { keptSessionViewers.remove(userID) }
             viewer.fixedResolutionProblem = { [weak self] in
                 guard let self else { return "RmacDP closed before the viewer loaded." }
                 return await self.fixedResolutionProblem(username: username, userID: userID)
@@ -6338,6 +6383,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 guard let self, let viewer, self.desktopViewers[userID] === viewer else { return }
                 self.status.stringValue = "Desktop connected · \(username)"
                 if let timing { self.status.toolTip = "Milliseconds from Connect\n" + timing.summary }
+                if keptSession {
+                    let wanted = experimentalViewerResolutions.joined(separator: "+")
+                    if keeperDisplays != "default", keeperDisplays != wanted {
+                        self.status.stringValue = "Desktop connected · \(username) — kept display size \(keeperDisplays) kept (disconnect and release kept displays to change size)"
+                    }
+                }
                 if self.keepDisplayAlive, !self.logsOutOnClose, !keeperPassword.isEmpty {
                     self.keepRequests[userID] = KeepRequest(
                         username: username, password: keeperPassword, displays: keeperDisplays)
@@ -6441,7 +6492,7 @@ enum SessionKeeper {
         let socket = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard socket >= 0 else { return nil }
         defer { close(socket) }
-        var timeout = timeval(tv_sec: 1, tv_usec: 0)
+        var timeout = timeval(tv_sec: 0, tv_usec: 250_000)
         setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         let connected = withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -6452,6 +6503,10 @@ enum SessionKeeper {
         var pid: pid_t = 0
         var size = socklen_t(MemoryLayout<pid_t>.size)
         guard getsockopt(socket, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0, pid > 1 else { return nil }
+        var sendTimeout = timeval(tv_sec: 0, tv_usec: 200_000)
+        setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size))
+        var shortRecv = timeval(tv_sec: 0, tv_usec: 250_000)
+        setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &shortRecv, socklen_t(MemoryLayout<timeval>.size))
         var bytes = [UInt8](repeating: 0, count: 128)
         let count = read(socket, &bytes, bytes.count)
         guard count > 0 else { return nil }
@@ -6528,6 +6583,10 @@ if CommandLine.arguments.dropFirst().first == "--resolution-agent" {
                                         keyEquivalent: "d")
     disconnectAll.keyEquivalentModifierMask = [.command, .shift]
     disconnectAll.target = delegate
+    let releaseKept = appMenu.addItem(withTitle: "Release Kept Displays",
+                                      action: #selector(AppDelegate.releaseKeptDisplays),
+                                      keyEquivalent: "")
+    releaseKept.target = delegate
     appMenu.addItem(.separator())
     appMenu.addItem(withTitle: "Quit RmacDP", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     appItem.submenu = appMenu

@@ -763,6 +763,10 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     /// A non-nil string refuses the launch; checked in show() immediately
     /// before the page loads.
     var fixedResolutionProblem: (() async -> String?)?
+    /// True when reattaching to a display held by the session keeper: skips
+    /// fixed-size sizing, but still runs fixedResolutionProblem() right before
+    /// page load so a keeper that lost the display mid-connect refuses.
+    var attachKeptSession = false
     var onFirstPicture: (() -> Void)?
     private var startupFailure: Error?
     var onClose: (() -> Void)?
@@ -1312,7 +1316,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         // Last-moment recheck, immediately before the page loads. The probe
         // and relay startup can take seconds; if the console owner or the
         // target's login changed, refuse instead of loading.
-        if fixedMode {
+        if fixedMode || attachKeptSession {
             guard let fixedResolutionProblem else { return false }
             // A valid port ends the relay handshake. Session evidence can take
             // longer than that handshake, particularly after launchctl exit 125.
